@@ -1,0 +1,231 @@
+
+--[[
+    ORION Anti-Cheat V1
+    Universal Roblox Server Protection
+    Version: 1.0.0
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local CONFIG = {
+    VERSION = "1.0.0",
+
+    -- Movement detection
+    CHECK_INTERVAL = 0.25,
+    MAX_HORIZONTAL_SPEED = 65,
+    MAX_VERTICAL_SPEED = 110,
+    MOVEMENT_TOLERANCE = 12,
+
+    -- RemoteEvent protection
+    MAX_REMOTE_CALLS = 45,
+    REMOTE_WINDOW = 1,
+
+    -- Detection system
+    MAX_STRIKES = 5,
+    STRIKE_COOLDOWN = 2,
+
+    -- Logging
+    DEBUG = true
+}
+
+local PlayerData = {}
+
+local function log(message)
+    if CONFIG.DEBUG then
+        print("[ORION AC] " .. message)
+    end
+end
+
+local function warnLog(message)
+    warn("[ORION AC] " .. message)
+end
+
+local function createPlayerData()
+    return {
+        strikes = 0,
+        lastStrike = 0,
+        lastPosition = nil,
+        lastCheck = 0,
+        remoteCalls = 0,
+        remoteWindowStart = os.clock()
+    }
+end
+
+local function getData(player)
+    return PlayerData[player]
+end
+
+local function detect(player, reason)
+    local data = getData(player)
+    if not data then return end
+
+    local now = os.clock()
+
+    if now - data.lastStrike < CONFIG.STRIKE_COOLDOWN then
+        return
+    end
+
+    data.lastStrike = now
+    data.strikes += 1
+
+    warnLog(string.format(
+        "%s | Detection: %s | Strikes: %d/%d",
+        player.Name,
+        reason,
+        data.strikes,
+        CONFIG.MAX_STRIKES
+    ))
+
+    if data.strikes >= CONFIG.MAX_STRIKES then
+        player:Kick("ORION Anti-Cheat: Suspicious activity detected.")
+    end
+end
+
+-- Movement monitoring
+
+local function checkMovement(player, deltaTime)
+    local data = getData(player)
+    if not data then return end
+
+    local character = player.Character
+    if not character then
+        data.lastPosition = nil
+        return
+    end
+
+    local root = character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+
+    if not root or not humanoid then
+        return
+    end
+
+    if humanoid.Health <= 0 or humanoid.SeatPart then
+        data.lastPosition = root.Position
+        return
+    end
+
+    -- Server-authorized teleport exemption
+    local exemptUntil = player:GetAttribute("OrionAC_ExemptUntil")
+
+    if exemptUntil and os.clock() < exemptUntil then
+        data.lastPosition = root.Position
+        return
+    end
+
+    local currentPosition = root.Position
+    local previousPosition = data.lastPosition
+
+    data.lastPosition = currentPosition
+
+    if not previousPosition then
+        return
+    end
+
+    local displacement = currentPosition - previousPosition
+
+    local horizontalDistance = Vector3.new(
+        displacement.X,
+        0,
+        displacement.Z
+    ).Magnitude
+
+    local verticalDistance = math.abs(displacement.Y)
+
+    local horizontalSpeed = horizontalDistance / math.max(deltaTime, 0.01)
+    local verticalSpeed = verticalDistance / math.max(deltaTime, 0.01)
+
+    if horizontalSpeed > CONFIG.MAX_HORIZONTAL_SPEED then
+        detect(player, "Abnormal horizontal movement")
+    end
+
+    if verticalSpeed > CONFIG.MAX_VERTICAL_SPEED then
+        detect(player, "Abnormal vertical movement")
+    end
+end
+
+-- RemoteEvent rate limiter
+
+local function monitorRemote(remote)
+    if not remote:IsA("RemoteEvent") then
+        return
+    end
+
+    if remote:GetAttribute("OrionAC_IgnoreRateLimit") then
+        return
+    end
+
+    remote.OnServerEvent:Connect(function(player)
+        local data = getData(player)
+        if not data then return end
+
+        local now = os.clock()
+
+        if now - data.remoteWindowStart >= CONFIG.REMOTE_WINDOW then
+            data.remoteCalls = 0
+            data.remoteWindowStart = now
+        end
+
+        data.remoteCalls += 1
+
+        if data.remoteCalls > CONFIG.MAX_REMOTE_CALLS then
+            detect(player, "RemoteEvent rate limit exceeded")
+        end
+    end)
+end
+
+-- Initialize existing remotes
+
+for _, object in ipairs(ReplicatedStorage:GetDescendants()) do
+    monitorRemote(object)
+end
+
+-- Monitor newly created remotes
+
+ReplicatedStorage.DescendantAdded:Connect(function(object)
+    monitorRemote(object)
+end)
+
+-- Player initialization
+
+Players.PlayerAdded:Connect(function(player)
+    PlayerData[player] = createPlayerData()
+
+    player.CharacterAdded:Connect(function(character)
+        local data = getData(player)
+        if data then
+            data.lastPosition = nil
+        end
+
+        log("Character initialized: " .. player.Name)
+    end)
+
+    log("Protection initialized: " .. player.Name)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    PlayerData[player] = nil
+end)
+
+-- Main monitoring loop
+
+local elapsed = 0
+
+RunService.Heartbeat:Connect(function(deltaTime)
+    elapsed += deltaTime
+
+    if elapsed < CONFIG.CHECK_INTERVAL then
+        return
+    end
+
+    local interval = elapsed
+    elapsed = 0
+
+    for player in pairs(PlayerData) do
+        checkMovement(player, interval)
+    end
+end)
+
+log("ORION Anti-Cheat V" .. CONFIG.VERSION .. " loaded.")
